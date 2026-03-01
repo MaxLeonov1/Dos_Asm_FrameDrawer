@@ -2,47 +2,172 @@
 .code
 org 100h
 
-; === Constants ===
-TL_CHAR     equ 0C9h
-TR_CHAR     equ 0BBh
-BL_CHAR     equ 0C8h
-BR_CHAR     equ 0BCh
-HORZ_CHAR   equ 0CDh
-VERT_CHAR   equ 0BAh
-
 start:
     jmp main
 
-; =============================================================
-; Reads  the command line arguments length and offset from the PSP
-; Entry: DS -> PSP
-; Exit:  AX = Adjusted length of the string, 
-;        SI = Offset (82h)
-; Exp:   NONE
-; Destr: NONE
-; =============================================================
-GetCMDString proc
-    xor ax, ax
-    mov al, ds:[80h]    ; get str len
+; === Global Vars ===
+; Default frame characters: TL, TR, BL, BR, HORZ, VERT
+frame_chars db 0C9h, 0BBh, 0C8h, 0BCh, 0CDh, 0BAh 
+msg_ptr     dw 0
+msg_len     dw 0
 
-    cmp al, 1           ; return if <= 1 space
-    jbe no_args
+; =============================================================
+; Parses command line arguments, acting as a dispatcher
+; Entry: DS -> PSP (80h - length, 81h - tail)
+; Exit:  msg_ptr, msg_len, frame_chars (if they are updated)
+; Destr: AX, BX, CX, DX, SI, DI
+; =============================================================
+ParseCMD proc
+    mov cl, ds:[80h]    ; get cmd length
+    xor ch, ch
+    cmp cx, 0
+    je parse_done
 
-    dec al              ; ignore 1 space
-    mov si, 82h         ; start at 82h (space ignored)
+    mov si, 81h         ; cmd line offset
+next_token:
+    call SkipSpaces
+    cmp cx, 0
+    je parse_done
+
+    cmp byte ptr [si], '-'
+    jne not_a_flag      ; skip if doesn't start with '-'
+
+    inc si              ; skip '-'
+    dec cx
+    cmp cx, 0
+    je parse_done
+
+    mov al, [si]        ; read flag char
+    inc si
+    dec cx
+
+    cmp al, 's'
+    jne check_m
+    call ParseFlagS
+    jmp next_token
+
+check_m:
+    cmp al, 'm'
+    jne not_a_flag      ; unknown flag - skip
+    call ParseFlagM
+    jmp next_token
+
+not_a_flag:
+    call SkipWord
+    jmp next_token
+
+parse_done:
     ret
-
-no_args:
-    xor ax, ax          
-    ret
-GetCMDString endp
+ParseCMD endp
 
 ; =============================================================
-; Draws a centered frame on the screen
-; Entry: Stack: [bp+8] Color, [bp+6] StartRow, [bp+4] Width;
+; Parses the -s flag arguments (6 frame characters)
+; Entry: SI -> Position after 's', CX -> Remaining length
+; Exit:  frame_chars updated, SI/CX point to next token
+; Destr: AX, BX, CX, SI, DI
+; =============================================================
+ParseFlagS proc
+    mov bx, 6
+    mov di, offset frame_chars
+read_s_loop:
+    call SkipSpaces
+    cmp cx, 0
+    je s_done
+    mov al, [si]
+    mov [di], al
+    inc di
+    inc si
+    dec cx
+    dec bx
+    jnz read_s_loop
+s_done:
+    ret
+ParseFlagS endp
+
+; =============================================================
+; Parses the -m flag argument
+; Entry: SI -> Position after 'm', CX -> Remaining length
+; Exit:  msg_ptr, msg_len updated if valid quote found
+; Destr: AX, CX, DX, SI
+; =============================================================
+ParseFlagM proc
+    call SkipSpaces
+    cmp cx, 0
+    je mes_done
+
+    cmp byte ptr [si], '"'
+    jne mes_done
+
+    inc si              ; skip '"'
+    dec cx
+    mov [msg_ptr], si
+    xor dx, dx          ; length counter
+
+mes_loop:
+    cmp cx, 0           ; cmd line end check
+    je mes_end
+    mov al, [si]
+    cmp al, '"'         ; checking for '"'
+    je mes_end
+    inc dx
+    inc si
+    dec cx
+    jmp mes_loop
+
+mes_end:
+    mov [msg_len], dx   ; saving length
+    cmp cx, 0
+    je mes_done
+    inc si              ; skip '"'
+    dec cx
+
+mes_done:
+    ret
+ParseFlagM endp
+
+; =============================================================
+; Skips space characters in the string
+; Entry: SI -> Current position, CX -> Remaining length
+; Exit:  SI -> First non-space char, CX -> Updated length
+; Destr: SI, CX
+; =============================================================
+SkipSpaces proc
+skip_loop:
+    cmp cx, 0
+    je skip_done
+    cmp byte ptr [si], ' '
+    jne skip_done
+    inc si
+    dec cx
+    jmp skip_loop
+skip_done:
+    ret
+SkipSpaces endp
+
+; =============================================================
+; Skips characters until a space is found
+; Entry: SI -> Current position, CX -> Remaining length
+; Exit:  SI -> First space char (or end), CX -> Updated length
+; Destr: SI, CX
+; =============================================================
+SkipWord proc
+skip_w_loop:
+    cmp cx, 0
+    je skip_w_done
+    cmp byte ptr [si], ' '
+    je skip_w_done
+    inc si
+    dec cx
+    jmp skip_w_loop
+skip_w_done:
+    ret
+SkipWord endp
+
+; =============================================================
+; Draws a centered frame on the screen using frame_chars array
+; Entry: Stack: [bp+8] Color, [bp+6] StartRow, [bp+4] Width
 ; Exit:  SP is incremented by 6
-; Expr:  DF = 0
-;        ES = 0B800h
+; Exp:   DF = 0, ES = 0B800h
 ; Destr: NONE (all registers are stored)
 ; =============================================================
 DrawFrame proc
@@ -69,19 +194,19 @@ DrawFrame proc
     mov ah, [bp+8]      ; color       
 
     ; === Top ===
-    mov al, TL_CHAR
+    mov al, [frame_chars + 0] ; TL
     stosw
     mov cx, [bp+4]      
     sub cx, 2
-    mov al, HORZ_CHAR
+    mov al, [frame_chars + 4] ; HORZ
     rep stosw
-    mov al, TR_CHAR
+    mov al, [frame_chars + 1] ; TR
     stosw
 
     ; === Sides ===
     mov cx, 3           ; height           
 draw_sides:
-    mov al, VERT_CHAR
+    mov al, [frame_chars + 5] ; VERT
     add bx, 160
     mov di, bx
     stosw
@@ -89,19 +214,20 @@ draw_sides:
     sub dx, 2           ; width - 2
     shl dx, 1           ; (width - 2)*2
     add di, dx
+    mov al, [frame_chars + 5] ; VERT
     stosw
     loop draw_sides
 
     ; === Bottom ===
     add bx, 160
     mov di, bx
-    mov al, BL_CHAR
+    mov al, [frame_chars + 2] ; BL
     stosw
     mov cx, [bp+4]      
     sub cx, 2
-    mov al, HORZ_CHAR
+    mov al, [frame_chars + 4] ; HORZ
     rep stosw
-    mov al, BR_CHAR
+    mov al, [frame_chars + 3] ; BR
     stosw
 
     pop dx di cx bx ax bp
@@ -110,11 +236,10 @@ DrawFrame endp
 
 ; =============================================================
 ; Prints a centered string to the screen
-; Entry: Stack: [bp+10] Row number, [bp+8] Color, [bp+6] Length, [bp+4] String offset;
+; Entry: Stack: [bp+10] Row, [bp+8] Color, [bp+6] Length, [bp+4] Offset
 ; Exit:  NONE
-; Expr:  DF = 0
-;        ES = 0B800h
-; Destr: NONE   (all registers are stored)
+; Exp:   DF = 0, ES = 0B800h
+; Destr: NONE (all registers are stored)
 ; =============================================================
 PrintString proc
     push bp
@@ -135,7 +260,8 @@ PrintString proc
 
     mov si, [bp+4]      ; address
     mov cx, [bp+6]      ; length
-    jcxz done_print
+    cmp cx, 0
+    je done_print
 
     xor ax, ax
     mov ah, [bp+8]      ; color                 
@@ -153,31 +279,35 @@ PrintString endp
 ; ========== MAIN ==========
 
 main:
-    ; === Set Vid Seg ===
+    ; === Set Video Segment ===
     mov ax, 0B800h
     mov es, ax
     
-    ; === CLS ===
+    ; === Clear Screen ===
     xor di, di
     mov cx, 80 * 25
     mov ax, 0720h       
     rep stosw
 
-    call GetCMDString
+    call ParseCMD
     
+    mov ax, [msg_len]
     cmp ax, 0           
-    je do_exit
+    je do_exit          ; Exit if no message was provided
+
+    mov si, [msg_ptr]
 
     push si             ; address
     push ax             ; length
 
     mov bx, ax          
-    add bx, 4           ; width = length + 4
+    add bx, 4           ; Frame width = message length + 4
 
     push 07h            ; color
     push 5              ; row
     push bx             ; width
     call DrawFrame
+    
     pop ax              ; restore length
     pop si              ; restore address
     
